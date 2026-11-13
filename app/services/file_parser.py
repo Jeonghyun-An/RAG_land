@@ -5,7 +5,7 @@ HWP 파일 처리 개선
 - parse_any: HWP 로컬 파일 처리 로직 추가
 """
 from __future__ import annotations
-from typing import Dict, List, Tuple, Union, Optional
+from typing import Dict, List, NamedTuple, Tuple, Union, Optional
 import os, re
 from io import BytesIO
 from app.services.ocr_service import _norm_easyocr_langs
@@ -316,22 +316,24 @@ def _ocr_with_easyocr(images_iter, by_page: bool, lang: str) -> Union[str, List[
     height_ths = float(os.getenv("OCR_HEIGHT_THS", "0.5"))
 
     # Reader 는 재사용하고, GPU 메모리가 모자라면 CPU 로 다시 읽는다(easyocr_runtime)
+    accept_conf = _env_float("OCR_ORIENT_CONF", 0.5)
+    accept_chars = _env_int("OCR_ORIENT_MIN_CHARS", 40)
+    accept_tall = _env_float("OCR_ORIENT_MAX_TALL", 0.2)
+    accept_junk = _env_float("OCR_ORIENT_MAX_JUNK", 0.3)
     pages: List[Tuple[int, str]] = []
-    
+
     for pno, img in images_iter:
         if img.ndim == 3 and img.shape[2] == 4:
             img = img[:, :, :3]
-        
-        best_text = ""
-        
-        for angle in [0, 90, 180, 270]:
+
+        best, best_angle, reads = None, 0, 0
+
+        for angle in _ORIENT_ORDER:
             if angle != 0:
-                pil_img = Image.fromarray(img)
-                pil_img = pil_img.rotate(-angle, expand=True)
-                rotated_img = np.array(pil_img)
+                rotated_img = np.array(Image.fromarray(img).rotate(-angle, expand=True))
             else:
                 rotated_img = img
-            
+
             res = easyocr_runtime.readtext(
                 rotated_img, langs, gpu,
                 detail=1,
@@ -339,20 +341,101 @@ def _ocr_with_easyocr(images_iter, by_page: bool, lang: str) -> Union[str, List[
                 width_ths=width_ths,
                 height_ths=height_ths,
             )
-            
-            if res:
-                sorted_res = sorted(res, key=lambda x: (x[0][0][1], x[0][0][0]))
-                text = " ".join([x[1] for x in sorted_res if len(x) >= 2 and x[1]]).strip()
-                
-                if len(text) > len(best_text):
-                    best_text = text
-        
-        if best_text:
-            pages.append((pno, best_text))
-    
+            reads += 1
+            q = _ocr_read_quality(res)
+            if q.text and (best is None or q.score > best.score):
+                best, best_angle = q, angle
+            if (q.conf >= accept_conf and len(q.text) >= accept_chars
+                    and q.tall <= accept_tall and q.junk <= accept_junk):
+                break           # 이 방향이 바르게 읽혔다 — 나머지 방향은 읽지 않는다(고르는 것은 위의 best)
+
+        if best is not None:
+            pages.append((pno, best.text))
+        b = best or _OcrRead("", 0.0, 0.0, 0.0, 0.0)
+        print(f"[OCR] p{pno}: {best_angle}° 신뢰도 {b.conf:.2f}, {len(b.text)}자, {reads}번 읽음")
+
     if by_page:
         return pages
     return "\n\n".join([t for _, t in pages]).strip()
+
+
+# ---- 페이지 방향 판단 -------------------------------------------------------------------------
+# 스캔 페이지는 옆으로 눕힌 표(90°)가 흔해 4방향을 읽어 본다. 예전에는 4방향을 모두 읽고 글자가
+# 가장 많은 쪽을 골랐는데, 거꾸로 읽어도 깨진 글자가 비슷한 양으로 나와 위험했다
+#   - 영문 836번 5쪽: 바른 방향 205자, 틀린 방향 204자 — 1자 차이로 겨우 맞음
+#   - 한글은 거꾸로 읽은 쪽이 더 길어(601번 4쪽 1,628자 대 1,929자) 13쪽 중 11쪽을 뒤집힌 채로 골랐다
+# 그리고 CPU 로는 페이지마다 4번 읽어 느렸다.
+# 판단 근거(실측 2026-11-13, 운영 이미지 CPU, 영문 스캔 16쪽·한글 13쪽·방향 섞인 쪽 10쪽)
+#   1) 신뢰도(글자 수로 가중 평균): 바르게 읽으면 0.43~0.91, 옆·거꾸로 읽으면 대개 0.35 이하
+#   2) 글상자 모양: 글줄이 가로로 놓이면 상자가 넓고, 옆으로 누운 글줄은 상자가 세로로 길다.
+#      바르게 읽은 쪽은 세로로 긴 상자의 넓이 비율이 0.23 이하인데, 옆으로 누운 표에 바로 선
+#      머리글·꼬리글만 붙은 쪽(550번 208쪽 등)을 0° 로 읽으면 신뢰도가 0.48~0.58 로 기준(0.5) 근처이거나
+#      넘어도 세로 상자 비율이 0.57~0.90 이다(방향 섞인 쪽 전체로는 0.28~0.90) — 신뢰도만 보면 머리글만
+#      남기고 표를 잃는다.
+#   3) 깨진 상자 넓이: 옆으로 누운 표의 칸 글자 길이가 같으면(날짜·봉인 번호 열) EasyOCR 가 여러 줄을
+#      넓은 상자 하나로 묶어 2) 에 걸리지 않는다. 영문 머리글이 길면 0° 신뢰도가 0.50~0.62 로 기준을
+#      넘어 표를 잃었다(2차 검토가 만든 점검 기록표 쪽, 실제 코드로 재현). 그 넓은 상자들은 신뢰도가
+#      0 에 가까워 신뢰도 0.2 미만 상자의 넓이 비율이 0.67~0.83 이고, 바르게 읽혀 1)·2) 를 넘는
+#      쪽(71쪽)은 0.21 이하(최댓값 548번 1쪽 0.204)였다. 큰 도장·서명이 있는 쪽은 바르게 읽혀도 이 비율이
+#      0.3 을 넘어 4방향을 다 읽을 수 있다(고르는 결과는 같고 시간만 더 든다).
+# → 0°, 90°, 270°, 180° 순서로 읽다가 신뢰도 OCR_ORIENT_CONF(0.5) 이상, OCR_ORIENT_MIN_CHARS(40)자
+#   이상, 세로 상자 넓이 비율 OCR_ORIENT_MAX_TALL(0.2) 이하, 깨진 상자 넓이 비율 OCR_ORIENT_MAX_JUNK(0.3)
+#   이하인 방향이 나오면 멈춘다. 고르는 것은 멈추든 아니든 읽은 방향 중 '믿을 만한 글자 수'(글자 수 ×
+#   신뢰도)가 가장 큰 쪽이다 — 검사를 통과한 틀린 방향이 앞서 읽은 바른 방향을 덮지 않게(통과한 방향을
+#   그대로 쓰면 3) 검사 전 시험에서 틀린 선택이 18 → 28 로 늘었다).
+#   모의시험(실제 68쪽(그중 5쪽은 실제 쪽에 다른 쪽 머리글을 붙인 것) + 합성 21쪽을 각각 4방향으로 돌린
+#   356 경우): 틀린 선택 8(예전 규칙 76). 남은 8건은 예전 규칙도 틀리는 합성 3쪽(숫자만 있는 표를
+#   거꾸로·270° 로 둔 2쪽, 성긴 양식에 머리글을 붙인 1쪽). 실제 68쪽 읽은 횟수 272 → 103.
+#   OCR_ORIENT_CONF 를 1 보다 크게 주면 예전처럼 항상 4방향을 모두 읽는다(고르는 방법은 위의 점수 기준).
+_ORIENT_ORDER = (0, 90, 270, 180)      # 옆으로 누운 표가 90° 로 많아 그다음에 본다
+_JUNK_CONF = 0.2                       # 이 신뢰도 미만인 글상자는 깨진 글로 본다
+
+
+class _OcrRead(NamedTuple):
+    text: str
+    conf: float     # 글자 수로 가중한 평균 신뢰도
+    score: float    # 글자 수 × 신뢰도 합('믿을 만한 글자 수')
+    tall: float     # 세로로 긴 글상자(높이 > 너비)가 차지하는 넓이 비율
+    junk: float     # 신뢰도 _JUNK_CONF 미만 글상자가 차지하는 넓이 비율
+
+
+def _ocr_read_quality(res) -> _OcrRead:
+    """EasyOCR detail=1 결과 [(상자 네 점, 글, 신뢰도), ...] 를 한 방향 읽기의 품질로 요약한다."""
+    pieces = []
+    for item in sorted(res or [], key=lambda x: (x[0][0][1], x[0][0][0])):
+        if len(item) >= 2 and item[1]:
+            try:
+                conf = float(item[2]) if len(item) >= 3 else 0.0
+            except (TypeError, ValueError):
+                conf = 0.0
+            try:
+                xs = [float(p[0]) for p in item[0]]
+                ys = [float(p[1]) for p in item[0]]
+                w, h = max(xs) - min(xs), max(ys) - min(ys)
+            except (TypeError, ValueError, IndexError):
+                w = h = 0.0
+            pieces.append((item[1], conf, w, h))
+    text = " ".join(p[0] for p in pieces).strip()
+    chars = sum(len(t) for t, *_ in pieces)
+    score = sum(len(t) * c for t, c, *_ in pieces)
+    area = sum(w * h for *_, w, h in pieces)
+    tall = sum(w * h for *_, w, h in pieces if h > w) / area if area > 0 else 0.0
+    junk = sum(w * h for _, c, w, h in pieces if c < _JUNK_CONF) / area if area > 0 else 0.0
+    return _OcrRead(text, score / chars if chars else 0.0, score, tall, junk)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
 
 def _has_cid_codes(text: str) -> bool:
     if not text:
