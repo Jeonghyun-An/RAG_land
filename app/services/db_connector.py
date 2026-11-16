@@ -23,9 +23,11 @@ def _dsn() -> str:
 class DBConnector:
     def __init__(self):
         self.user = os.getenv("CUBRID_USER", "nuclear")
-        self.password = os.getenv("CUBRID_PASSWORD", "nuclear13!#")
+        self.password = os.getenv("CUBRID_PASSWORD", "")      # 운영 스택 환경변수로만 받는다(코드에 기본값 두지 않음)
 
     def connect(self):
+        if not self.password:
+            raise RuntimeError("CUBRID_PASSWORD 환경변수가 설정되지 않았습니다 — 스택 환경변수에 DB 비밀번호를 넣어 주세요")
         conn = CUBRIDdb.connect(_dsn(), user=self.user, password=self.password)
         try:
             cur = conn.cursor()
