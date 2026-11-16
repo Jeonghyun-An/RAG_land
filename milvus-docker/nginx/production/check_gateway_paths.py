@@ -35,7 +35,8 @@ REGEXES = [  # app.conf 의 정규식 location 순서와 동일
     ("job-stream", re.compile(r"^/rag/llama/job/[^/]+/stream$"), "allow"),
     ("upload", re.compile(r"^/rag/llama/upload(/|$)"), "admin"),
     ("stt", re.compile(r"^/rag/llama/stt(/|$)"), "allow"),
-    ("service", re.compile(r"^/rag/llama/(jobs?|doc|files?|rag|status|view|download|healthz)(/|$)"), "allow"),
+    # 화면 조회 경로: GET/HEAD 만 전달, OPTIONS 는 204, 그 외 메서드는 405
+    ("service", re.compile(r"^/rag/llama/(jobs?|doc|files?|rag|status|view|download|healthz)(/|$)"), "read"),
     ("java", re.compile(r"^/llama/java(/|$)"), "java"),
 ]
 PREFIXES = [("/rag/minio/", True), ("/rag/stt/", True), ("/rag/", True),   # (경로, ^~ 여부)
@@ -86,6 +87,10 @@ def classify(method: str, raw_path: str, xff: str):
         if regex.search(norm):
             if kind == "allow":
                 return "allow", name
+            if kind == "read":
+                if method == "OPTIONS" or method in ("GET", "HEAD"):
+                    return "allow", name
+                return "block", "조회 경로는 GET/HEAD 만 허용 → 405"
             if kind == "admin":
                 return "admin", "관리자 IP 전용"
             if kind == "java":

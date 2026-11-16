@@ -34,6 +34,13 @@ GATED_NAMES = (
     "upload",   # 문서 업로드(화면 미사용, 문서 등록은 /llama/java 연계) — Gateway 를 거치지 않는 직접 업로드도 차단
 )
 GATED_PREFIXES = tuple(f"{API_BASE}/{n}" for n in GATED_NAMES)
+
+# 조회(GET·HEAD·OPTIONS)는 공개하고, 그 밖의 메서드(삭제·수정 등)만 관리자 전용인 경로.
+#   file : GET /llama/file/{key} 는 서명 URL 발급(조회)이라 열어 두고,
+#          DELETE /llama/file/{key}(MinIO 객체 삭제)는 막는다. (2026-11-16 미인증 삭제 발견)
+WRITE_GATED_NAMES = ("file",)
+WRITE_GATED_PREFIXES = tuple(f"{API_BASE}/{n}" for n in WRITE_GATED_NAMES)
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _HEADER = b"x-admin-gate"
 
 
@@ -41,15 +48,30 @@ def _flag(name: str, default: str) -> bool:
     return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "y"}
 
 
-def _matches(path: str) -> bool:
-    return any(path == p or path.startswith(p + "/") for p in GATED_PREFIXES)
+def _matches(path: str, prefixes: Tuple[str, ...]) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
+def _matches_any_form(path: str, prefixes: Tuple[str, ...]) -> bool:
+    """원래 경로와, 중복 슬래시·'..' 로 우회하지 못하도록 정리한 경로를 함께 검사한다."""
+    path = path or ""
+    collapsed = re.sub(r"/+", "/", path)
+    return (_matches(path, prefixes) or _matches(collapsed, prefixes)
+            or _matches(posixpath.normpath(collapsed), prefixes))
 
 
 def is_gated_path(path: str) -> bool:
-    """보호 대상 경로 여부. 중복 슬래시·'..' 로 우회하지 못하도록 정리한 경로도 함께 검사한다."""
-    path = path or ""
-    collapsed = re.sub(r"/+", "/", path)
-    return _matches(path) or _matches(collapsed) or _matches(posixpath.normpath(collapsed))
+    """모든 메서드가 관리자 전용인 경로 여부."""
+    return _matches_any_form(path, GATED_PREFIXES)
+
+
+def is_gated_request(method: str, path: str) -> bool:
+    """이 요청(메서드+경로)이 관리자 전용인지. is_gated_path 에 메서드별 보호 경로를 더한다."""
+    if is_gated_path(path):
+        return True
+    if (method or "").upper() in _READ_METHODS:
+        return False
+    return _matches_any_form(path, WRITE_GATED_PREFIXES)
 
 
 def evaluate(header_value: str) -> Tuple[bool, int, str]:
@@ -79,7 +101,7 @@ class AdminGateMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and is_gated_path(scope.get("path", "")):
+        if scope["type"] == "http" and is_gated_request(scope.get("method", ""), scope.get("path", "")):
             value = b""
             for key, val in scope.get("headers", []):
                 if key == _HEADER:
