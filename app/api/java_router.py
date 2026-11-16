@@ -31,6 +31,7 @@ from app.services.internal_auth import verify_internal_token as _verify_internal
 from app.services.iaea_smart_processor import process_if_needed
 from app.services.pdf_converter import convert_to_pdf, convert_bytes_to_pdf_bytes, ConvertError
 from app.services import job_state
+from app.services.gpu_memory import release_cached_gpu_memory
 from app.services.minio_store import MinIOStore
 from datetime import timezone
 import mimetypes
@@ -458,10 +459,26 @@ def _ingest_workers() -> int:
 _INGEST_POOL = ThreadPoolExecutor(max_workers=_ingest_workers(), thread_name_prefix="java-ingest")
 
 
+def _run_job_then_release_gpu(job, kwargs):
+    """전용 스레드에서 job 을 실행하고, 성공·실패와 관계없이 OCR·임베딩이 쥐고 있던 GPU 캐시를 돌려준다."""
+    try:
+        return asyncio.run(job(**kwargs))
+    finally:
+        release_cached_gpu_memory("문서 처리 후")
+
+
+async def _then_release_gpu(job, **kwargs):
+    """전용 스레드를 쓰지 않는 작업(수동 OCR 색인·SC 색인)도 끝나면 임베딩이 쥐고 있던 GPU 캐시를 돌려준다."""
+    try:
+        return await job(**kwargs)
+    finally:
+        release_cached_gpu_memory("문서 처리 후")
+
+
 async def _run_in_ingest_thread(job, **kwargs):
     """async 작업 job(**kwargs)을 전용 스레드의 별도 이벤트 루프에서 실행하고 끝날 때까지 (루프를 막지 않고) 기다린다."""
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(_INGEST_POOL, functools.partial(asyncio.run, job(**kwargs)))
+    await loop.run_in_executor(_INGEST_POOL, functools.partial(_run_job_then_release_gpu, job, kwargs))
 
 
 # ==================== Endpoints ====================
@@ -536,6 +553,7 @@ async def manual_ocr_and_index(
     job_id = str(uuid.uuid4())[:8]
     
     background_tasks.add_task(
+        _then_release_gpu,
         process_manual_ocr_and_index,
         job_id=job_id,
         data_id=request.data_id,
@@ -582,6 +600,7 @@ async def sc_index(
     job_id = str(uuid.uuid4())[:8]
     
     background_tasks.add_task(
+        _then_release_gpu,
         process_sc_index,
         job_id=job_id,
         data_id=request.data_id,

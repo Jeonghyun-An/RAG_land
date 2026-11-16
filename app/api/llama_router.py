@@ -44,7 +44,8 @@ from app.services.ocr_text_fix import (
     align_codes, contains_code, fix_ocr_confusions, fold_o0, variant_queries,
 )
 from app.services.model_registry import model_request_error
-from app.services.llama_model import generate_answer_unified
+from app.services.llama_model import generate_answer_unified, LLMUnavailableError
+from app.services.gpu_memory import release_cached_gpu_memory
 from app.services.minio_store import MinIOStore
 from app.services.pdf_converter import convert_stream_to_pdf_bytes, convert_to_pdf,convert_bytes_to_pdf_bytes, ConvertError
 from app.services.milvus_store_v2 import MilvusStoreV2
@@ -628,7 +629,9 @@ def index_pdf_to_milvus(
     except Exception as e:
         job_state.fail(job_id, str(e))
         raise
-    
+    finally:
+        release_cached_gpu_memory("업로드 문서 처리 후")     # OCR·임베딩이 쥐고 있던 GPU 캐시 반환
+
 def _content_disposition(disposition: str, filename: str) -> str:
     """
     latin-1 제한을 피하기 위해:
@@ -1436,6 +1439,8 @@ def generate(body: GenerateReq):
     try:
         result = generate_answer_unified(body.prompt, body.model_name)
         return {"response": result}
+    except LLMUnavailableError as e:
+        raise HTTPException(503, f"답변 생성 서버(LLM)가 응답하지 않습니다: {e}")
     except Exception as e:
         raise HTTPException(500, f"모델 응답 생성 실패: {e}")
 
@@ -1950,6 +1955,11 @@ def _ask_impl(req: AskReq, overrides: Optional[Dict[str, Any]] = None) -> AskRes
 
     except HTTPException:
         raise
+    except LLMUnavailableError as llm_error:
+        lang = _detect_lang(getattr(req, "question", "") or "")
+        raise HTTPException(503, _t(lang,
+                                    f"답변 생성 서버(LLM)가 응답하지 않습니다: {llm_error}",
+                                    f"The answer generation server (LLM) is not responding: {llm_error}"))
     except RuntimeError as milvus_error:
         lang = _detect_lang(getattr(req, "question", "") or "")
         raise HTTPException(503, _t(lang,

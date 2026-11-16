@@ -198,6 +198,18 @@ def test_job_error_text_is_hidden(env, monkeypatch):
     assert job_state._JOBS["job-x"]["error"] == raw          # 원본(연계·로그용)은 그대로
 
 
+def test_llm_down_is_503_not_a_milvus_error(env, monkeypatch):
+    from app.services.llama_model import LLMUnavailableError
+
+    def down(*a, **k):
+        raise LLMUnavailableError("model=gemma-3-12b: ConnectionError: Connection error.")
+    monkeypatch.setattr(lr, "generate_answer_unified", down)
+    r = _ask(env)
+    assert r.status_code == 503
+    assert "error_id" in r.json() and "Connection" not in r.text          # 상세는 로그에만
+    assert env["client"].post("/llama/generate", json={"prompt": "hi"}).status_code == 503
+
+
 def test_pipeline_error_hides_detail(env, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("connect to milvus:19530 failed user=root")

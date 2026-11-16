@@ -21,6 +21,23 @@ DEFAULT_MODEL_ALIAS = os.getenv("DEFAULT_MODEL_ALIAS", "qwen2.5-14b")
 
 LOADED_MODELS: Dict[str, Tuple[AutoModelForCausalLM, AutoTokenizer]] = {}
 
+
+class LLMUnavailableError(Exception):
+    """vLLM(답변 생성 서버)이 응답하지 않아 답변을 만들 수 없다.
+
+    RuntimeError 를 상속하지 않는다 — /ask 가 RuntimeError 를 Milvus 오류로 안내하기 때문.
+    """
+
+
+def _local_fallback_allowed() -> bool:
+    """vLLM 이 실패했을 때 같은 모델을 이 프로세스(GPU)에 직접 올려 답할지. 기본은 하지 않는다.
+
+    운영(2026-11-16): vLLM 재시작 중에 질문이 오면 예전에는 여기서 google/gemma-3-12b-it(약 24GB)를 직접 띄우려 했다.
+    GPU 가 거의 차 있어 남은 자리를 모두 채우고 나머지는 CPU 로 넘겨 매우 느렸고, 한번 올린 모델은 컨테이너를 다시
+    띄울 때까지 GPU 를 쥐고 있었다. 개발 환경 등에서 필요하면 LLM_LOCAL_FALLBACK=1 로 켠다.
+    """
+    return os.getenv("LLM_LOCAL_FALLBACK", "0").strip() == "1"
+
 def _auth_kwargs() -> dict:
     return {"token": HUGGINGFACE_TOKEN} if HUGGINGFACE_TOKEN else {}
 
@@ -189,10 +206,14 @@ def generate_answer_unified(
                 top_p=top_p,
                 stop=None
             )
-        except Exception:
-            pass
+        except Exception as e:
+            vllm_error = f"{type(e).__name__}: {str(e)[:200]}"
+        if not _local_fallback_allowed():
+            print(f"[LLM] vLLM 응답 없음(model={alias}) — 로컬 모델로 대신하지 않음: {vllm_error}")
+            raise LLMUnavailableError(f"model={alias}: {vllm_error}")
+        print(f"[LLM] vLLM 응답 없음(model={alias}) — LLM_LOCAL_FALLBACK=1 이라 로컬 모델로 대신함: {vllm_error}")
 
-    # 2) Transformers 폴백
+    # 2) Transformers 폴백 (USE_VLLM=0 이거나 vLLM 용이 아닌 모델, 또는 LLM_LOCAL_FALLBACK=1 일 때만)
     # 등록되지 않은 이름으로 임의 모델을 서버에서 내려받거나 띄우지 않는다(모델 허용목록, 보안대책 3.2)
     if not is_registered_model(alias) and os.getenv("ALLOW_UNREGISTERED_MODELS", "0").strip() != "1":
         raise ValueError("등록되지 않은 모델입니다.")

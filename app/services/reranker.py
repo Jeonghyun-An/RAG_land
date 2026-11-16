@@ -11,7 +11,22 @@ logger = logging.getLogger(__name__)
 RERANKER_MODEL = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
 RERANKER_BACKENDS = [x.strip() for x in os.getenv("RERANKER_BACKENDS", "flag,ce").split(",") if x.strip()]
 RERANKER_DEVICE = os.getenv("RERANKER_DEVICE", "cuda")
+# RERANKER_BATCH_SIZE: 이름과 달리 질문마다 리랭킹할 후보 수(llama_router 의 리랭킹 풀 크기)도 정한다 — 그대로 둔다.
 RERANKER_BATCH_SIZE = int(os.getenv("RERANKER_BATCH_SIZE", "64"))
+
+
+def _compute_batch() -> int:
+    try:
+        return max(1, int(os.getenv("RERANKER_COMPUTE_BATCH") or 32))
+    except ValueError:
+        return 32
+
+
+# GPU 에서 한 번에 계산하는 (질문, 후보) 쌍 수. 운영(2026-11-16)은 RERANKER_BATCH_SIZE=128 이라 질문마다 후보
+# 100개(최대 512토큰씩)를 한 번에 계산해 순간 메모리가 크게 늘었고, PyTorch 가 그만큼을 계속 쥐고 있었다.
+# 후보 수는 그대로 두고 32개씩 나눠 계산한다. 실측(bge-reranker-v2-m3 fp16, 후보 100개·약 1,000자): 최대 GPU 예약
+# 2.89 → 1.89GiB(모델 1.11GiB 포함), 점수 차이 0·상위 10개 순서 같음, 시간 1.38 → 1.29초.
+RERANKER_COMPUTE_BATCH = _compute_batch()
 
 def _strip_meta_line(s: str) -> str:
     if not s: return ""
@@ -57,14 +72,14 @@ def _score_flag(pairs: List[Tuple[str, str]]) -> List[float]:
     model = _load_flag_reranker()
     if model is None:
         raise RuntimeError("Flag reranker not available")
-    raw_scores = model.compute_score(pairs, normalize=True, batch_size=RERANKER_BATCH_SIZE)
+    raw_scores = model.compute_score(pairs, normalize=True, batch_size=RERANKER_COMPUTE_BATCH)
     return ensure_list(raw_scores)
 
 def _score_ce(pairs: List[Tuple[str, str]]) -> List[float]:
     model = _load_ce()
     if model is None:
         raise RuntimeError("CE reranker not available")
-    raw_scores = model.predict(pairs, batch_size=RERANKER_BATCH_SIZE)
+    raw_scores = model.predict(pairs, batch_size=RERANKER_COMPUTE_BATCH)
     return ensure_list(raw_scores)
 
 
